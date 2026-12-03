@@ -1,4 +1,37 @@
-"""Secure aggregation: pairwise masking, dropout correction and unmask stages."""
+"""Secure aggregation: pairwise masking, dropout correction and unmask stages.
+
+Acceptance contract for complaint 7714 (the "受理口径"):
+
+* the manifest version must equal the agreed string exactly; round is a
+  positive integer; modulus lies in [257, 2_100_000_000]; threshold in
+  [1, client count]; client count in [1, 64];
+* client names use ``[a-z0-9-_.]``, never start/end with a separator and
+  are unique inside one manifest; samples in [1, 1_000_000]; vector dims in
+  [1, 16] and every component is an integer residue ``0 <= v < modulus``;
+* the dropout list names only manifest clients, is unique and never covers
+  every client;
+* the pairwise seed depends only on the two names *after sorting* and the
+  round, so both directions derive the same seed while a round change
+  changes it; equal or invalid names yield no seed;
+* masking starts from the client's own update and adds the signed pairwise
+  masks in name order (``+`` when the local name sorts first, ``-``
+  otherwise); active/active pairs cancel pairwise and only the
+  online/dropped residuals remain;
+* ``dropout_correction`` returns the additive negation of that residual,
+  computed solely from online/dropped pairs;
+* screening requires ``max(manifest threshold, policy floor)`` online
+  clients: equality passes, fewer rejects; a policy may additionally cap
+  dropouts and pin the modulus, any mismatch rejects;
+* the pipeline moves received -> parsed -> masked -> corrected -> unmasked
+  one step at a time; skips and replays are audited as out-of-order and
+  leave the state untouched;
+* rollback restores the checkpoint of the most recent successful stage; a
+  late rollback after unmasked reinstates (and therefore never rewrites or
+  erases) the unmasked result;
+* the fingerprint covers exactly version, round, modulus, threshold, the
+  client content canonicalised by name, the dropout list and the unmasked
+  vector, so submission order and repeated execution do not change it.
+"""
 
 from __future__ import annotations
 
@@ -9,27 +42,51 @@ import string
 
 STAGES = ("received", "parsed", "masked", "corrected", "unmasked")
 VERSION = "secagg/1"
+
 MIN_MODULUS = 257
-MAX_MODULUS = 2_147_483_647
+# 二十一亿 = 2,100,000,000 (the agreed upper bound, not INT_MAX).
+MAX_MODULUS = 2_100_000_000
+
+MIN_CLIENTS = 1
 MAX_CLIENTS = 64
+MIN_DIMS = 1
 MAX_DIMS = 16
+MIN_SAMPLES = 1
 MAX_SAMPLES = 1_000_000
+
+REASON_INVALID_ROUND = "invalid-round"
+REASON_THRESHOLD_SHORT = "threshold-short"
+REASON_DROPOUT_CAP = "dropout-cap"
+REASON_MODULUS_MISMATCH = "modulus-mismatch"
+REASON_OK = "ok"
+
 _NAME_CHARS = frozenset(string.ascii_lowercase + string.digits + "-_.")
+_SEED_SEP = "|"
+
+
+def _is_real_int(value):
+    """True for genuine ints (``bool`` is excluded)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _name_ok(name):
-    if not isinstance(name, str) or not 1 <= len(name) <= 63:
+    """Validate a client name against the agreed character/boundary rules."""
+    if not isinstance(name, str) or len(name) == 0:
         return False
     if name[0] in "-_." or name[-1] in "-_.":
         return False
     return all(ch in _NAME_CHARS for ch in name)
 
 
+def _modulus_ok(modulus):
+    return _is_real_int(modulus) and MIN_MODULUS <= modulus <= MAX_MODULUS
+
+
 def _vector_ok(vector, modulus):
-    if not isinstance(vector, (list, tuple)) or not 1 <= len(vector) <= MAX_DIMS:
+    if not isinstance(vector, (list, tuple)) or not MIN_DIMS <= len(vector) <= MAX_DIMS:
         return False
     for value in vector:
-        if not isinstance(value, int) or isinstance(value, bool):
+        if not _is_real_int(value):
             return False
         if not 0 <= value < modulus:
             return False
@@ -37,16 +94,23 @@ def _vector_ok(vector, modulus):
 
 
 def pair_seed(left, right, rnd):
-    """Derive the pairwise seed shared by two clients in one round."""
+    """Derive the pairwise seed shared by two clients in one round.
+
+    The seed is a pure function of the two names sorted lexicographically
+    and the round, which makes the two directions identical and makes the
+    seed change when the round changes.
+    """
     if not _name_ok(left) or not _name_ok(right) or left == right:
         return None
-    if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd < 1:
+    if not _is_real_int(rnd) or rnd < 1:
         return None
-    low, high = left, right
-    return hashlib.sha256(f"{low}|{high}|{rnd}".encode("utf-8")).hexdigest()[:16]
+    low, high = sorted((left, right))
+    material = f"{low}{_SEED_SEP}{high}{_SEED_SEP}{rnd}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
 def _mask_vector(seed, dims, modulus):
+    """Deterministic per-coordinate mask stream for one pairwise seed."""
     out = []
     for index in range(dims):
         digest = hashlib.sha256(f"{seed}:{index}".encode("utf-8")).hexdigest()
@@ -54,105 +118,144 @@ def _mask_vector(seed, dims, modulus):
     return out
 
 
+def _pair_sign(local_name, peer_name):
+    """Sign applied to one pairwise drift in ``local_name``'s update.
+
+    The lexicographically smaller name always carries the positive term and
+    the larger name the negative one, so the two directions of the same
+    pair cancel when their updates are summed.
+    """
+    return 1 if local_name < peer_name else -1
+
+
 def mask_update(client, peers, rnd, modulus):
-    """Mask one client update against every peer in the round."""
+    """Mask one client update against every peer in the round.
+
+    Returns ``{"client": name, "masked": [...]}`` where ``masked`` is the
+    client's own vector plus the signed pairwise masks, all reduced modulo
+    ``modulus``. Returns ``None`` for any invalid argument.
+    """
     if not isinstance(client, dict):
         return None
     name = client.get("client")
     vector = client.get("vector")
     if not _name_ok(name):
         return None
-    if not isinstance(modulus, int) or isinstance(modulus, bool) or modulus < MIN_MODULUS:
+    if not _modulus_ok(modulus):
         return None
     if not _vector_ok(vector, modulus):
         return None
     if not isinstance(peers, (list, tuple)) or len(peers) > MAX_CLIENTS:
         return None
+
+    # Validate the whole peer set first: legal names, no self pair, no
+    # duplicates. Iterate in name order so the signed overlay is canonical.
+    unique_peers = []
     seen = set()
-    dims = len(vector)
-    masked = [0] * len(vector)
     for peer in peers:
         if not _name_ok(peer) or peer == name or peer in seen:
             return None
         seen.add(peer)
+        unique_peers.append(peer)
+
+    dims = len(vector)
+    masked = [value % modulus for value in vector]
+    for peer in sorted(unique_peers):
         seed = pair_seed(name, peer, rnd)
         if seed is None:
             return None
         drift = _mask_vector(seed, dims, modulus)
-        sign = 1 if name < peer else -1
+        sign = _pair_sign(name, peer)
         for index in range(dims):
             masked[index] = (masked[index] + sign * drift[index]) % modulus
     return {"client": name, "masked": masked}
 
 
 def dropout_correction(dropped, active, rnd, dims, modulus):
-    """Compute the correction that cancels masks left by dropped peers."""
-    if not isinstance(dims, int) or isinstance(dims, bool) or not 1 <= dims <= MAX_DIMS:
+    """Additive correction cancelling masks left by dropped peers.
+
+    Only online/dropped pairs contribute. The returned vector is the
+    negation (modulo ``modulus``) of the residual mask that the active
+    clients' masked updates carry from pairs with dropped clients, so that
+    ``masked_sum + correction`` equals the sum of the active true vectors.
+    """
+    if not _is_real_int(dims) or not MIN_DIMS <= dims <= MAX_DIMS:
         return None
-    if not isinstance(modulus, int) or isinstance(modulus, bool) or modulus < MIN_MODULUS:
+    if not _modulus_ok(modulus):
         return None
     if not isinstance(dropped, (list, tuple)) or not isinstance(active, (list, tuple)):
         return None
     if not active or len(active) + len(dropped) > MAX_CLIENTS:
         return None
-    active_names = list(active)
-    for name in active_names:
+
+    for name in active:
         if not _name_ok(name):
             return None
-    seen_dropped = []
-    correction = [0] * dims
+
+    gone = []
+    seen_dropped = set()
     for name in dropped:
-        if not _name_ok(name) or name in active_names or name in seen_dropped:
+        if not _name_ok(name) or name in active or name in seen_dropped:
             return None
-        seen_dropped.append(name)
-    for peer in active_names:
-        for gone in seen_dropped:
-            seed = pair_seed(peer, gone, rnd)
+        seen_dropped.add(name)
+        gone.append(name)
+
+    correction = [0] * dims
+    # Opposite sign to the residual term that mask_update put into the
+    # active update for the same online/dropped pair.
+    for peer in sorted(active):
+        for lost in sorted(gone):
+            seed = pair_seed(peer, lost, rnd)
             if seed is None:
                 return None
             drift = _mask_vector(seed, dims, modulus)
-            sign = 1 if peer < gone else -1
+            residual_sign = _pair_sign(peer, lost)
+            sign = -residual_sign
             for index in range(dims):
                 correction[index] = (correction[index] + sign * drift[index]) % modulus
     return correction
 
 
 def parse_round(raw):
-    """Parse one secure aggregation round."""
+    """Parse and fully validate one secure aggregation round.
+
+    Returns the canonical record dict, or ``None`` when any acceptance rule
+    is violated.
+    """
     if not isinstance(raw, dict):
         return None
-    if not str(raw.get("version", "")).startswith("secagg"):
+
+    # The version must equal the agreed string as a whole (no prefix match).
+    if raw.get("version") != VERSION:
         return None
+
     rnd = raw.get("round")
-    if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd < 1:
+    if not _is_real_int(rnd) or rnd < 1:
         return None
+
     modulus = raw.get("modulus")
-    if (
-        not isinstance(modulus, int)
-        or isinstance(modulus, bool)
-        or not 3 <= modulus <= MAX_MODULUS
-    ):
+    if not _modulus_ok(modulus):
         return None
+
     clients = raw.get("clients")
-    if not isinstance(clients, list) or not 1 <= len(clients) <= MAX_CLIENTS:
+    if not isinstance(clients, list) or not MIN_CLIENTS <= len(clients) <= MAX_CLIENTS:
         return None
-    seen = set()
+
+    seen_names = set()
     folded = []
     dims = None
     for client in clients:
         if not isinstance(client, dict):
             return None
         name = client.get("client")
-        if not _name_ok(name) or name in seen:
+        if not _name_ok(name) or name in seen_names:
             return None
-        seen.add(name)
+        seen_names.add(name)
+
         samples = client.get("samples")
-        if (
-            not isinstance(samples, int)
-            or isinstance(samples, bool)
-            or not 1 <= samples <= MAX_SAMPLES
-        ):
+        if not _is_real_int(samples) or not MIN_SAMPLES <= samples <= MAX_SAMPLES:
             return None
+
         vector = client.get("vector")
         if not _vector_ok(vector, modulus):
             return None
@@ -160,24 +263,29 @@ def parse_round(raw):
             dims = len(vector)
         elif len(vector) != dims:
             return None
+
         folded.append({"client": name, "samples": samples, "vector": list(vector)})
+
     dropouts = raw.get("dropouts")
     if dropouts is None:
         dropouts = []
     if not isinstance(dropouts, list):
         return None
     gone = []
+    seen_gone = set()
     for name in dropouts:
-        if not _name_ok(name) or name not in seen or name in gone:
+        if not _name_ok(name) or name not in seen_names or name in seen_gone:
             return None
+        seen_gone.add(name)
         gone.append(name)
+    # The dropout list must never cover every client.
     if len(gone) >= len(folded):
         return None
+
     threshold = raw.get("threshold")
-    if not isinstance(threshold, int) or isinstance(threshold, bool):
+    if not _is_real_int(threshold) or not 1 <= threshold <= len(folded):
         return None
-    if not 1 <= threshold <= len(folded):
-        return None
+
     return {
         "version": VERSION,
         "round": rnd,
@@ -190,30 +298,50 @@ def parse_round(raw):
 
 
 def evaluate_round(record, policy=None):
-    """Apply the threshold policy to one parsed round."""
-    invalid = {"allowed": False, "reason": "invalid-round", "threshold": 0}
+    """Screen a parsed round against the manifest threshold and policy.
+
+    The required online count is the larger of the manifest threshold and
+    the policy floor. Exactly the required count is served; one fewer is
+    rejected. A policy may additionally impose a dropout cap and a fixed
+    modulus; any mismatch rejects the round.
+    """
+    invalid = {"allowed": False, "reason": REASON_INVALID_ROUND, "threshold": 0}
     if not isinstance(record, dict):
         return invalid
     clients = record.get("clients")
     threshold = record.get("threshold")
-    if not isinstance(clients, list) or not isinstance(threshold, int):
+    if not isinstance(clients, list) or not _is_real_int(threshold):
         return invalid
+
     dropped = record.get("dropouts") or []
+    if not isinstance(dropped, (list, tuple)):
+        dropped = []
     active = len(clients) - len(dropped)
+
     required = threshold
     if isinstance(policy, dict):
-        raise_to = policy.get("min_threshold")
-        if isinstance(raise_to, int) and not isinstance(raise_to, bool) and raise_to > required:
-            required = raise_to
-    if active <= required:
-        return {"allowed": False, "reason": "threshold-short", "threshold": required}
+        floor = policy.get("min_threshold")
+        if _is_real_int(floor):
+            required = max(required, floor)
+
+    # Equality with the required floor must pass; strictly fewer rejects.
+    if active < required:
+        return {"allowed": False, "reason": REASON_THRESHOLD_SHORT, "threshold": required}
+
     if isinstance(policy, dict):
         cap = policy.get("max_dropouts")
-        _ = cap
-        want = policy.get("require_modulus")
-        if want is not None and want != record.get("modulus"):
-            return {"allowed": False, "reason": "modulus-mismatch", "threshold": required}
-    return {"allowed": True, "reason": "ok", "threshold": required}
+        if _is_real_int(cap) and len(dropped) > cap:
+            return {"allowed": False, "reason": REASON_DROPOUT_CAP, "threshold": required}
+
+        wanted_modulus = policy.get("require_modulus")
+        if wanted_modulus is not None and wanted_modulus != record.get("modulus"):
+            return {
+                "allowed": False,
+                "reason": REASON_MODULUS_MISMATCH,
+                "threshold": required,
+            }
+
+    return {"allowed": True, "reason": REASON_OK, "threshold": required}
 
 
 def new_context():
@@ -236,6 +364,7 @@ def new_context():
 
 
 def _checkpoint(ctx):
+    """Snapshot the current successful stage into the rollback checkpoint."""
     ctx["checkpoint"] = {
         "stage": ctx["stage"],
         "round": copy.deepcopy(ctx["round"]),
@@ -246,15 +375,21 @@ def _checkpoint(ctx):
 
 
 def advance(ctx, stage, payload=None):
-    """Move exactly one stage forward."""
+    """Move the pipeline exactly one stage forward.
+
+    Only ``current + 1`` is accepted. A forward skip, a replay of the
+    current stage or a backward move is recorded as ``out-of-order`` and
+    the context state is left untouched.
+    """
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
     current = STAGES.index(ctx["stage"]) if ctx.get("stage") in STAGES else -1
-    if STAGES.index(stage) <= current:
+    if current < 0 or STAGES.index(stage) != current + 1:
         ctx["audit"].append("out-of-order:" + str(stage))
         return False
     if not isinstance(payload, dict):
         return False
+
     if stage == "parsed":
         ctx["round"] = copy.deepcopy(payload)
     elif stage == "masked":
@@ -263,6 +398,7 @@ def advance(ctx, stage, payload=None):
         ctx["corrected"] = copy.deepcopy(payload)
     elif stage == "unmasked":
         ctx["unmasked"] = copy.deepcopy(payload)
+
     ctx["stage"] = stage
     ctx["audit"].append("stage:" + stage)
     _checkpoint(ctx)
@@ -270,27 +406,46 @@ def advance(ctx, stage, payload=None):
 
 
 def rollback(ctx, reason="rollback"):
-    """Restore the most recent stage checkpoint."""
+    """Restore the checkpoint of the most recent successful stage.
+
+    The checkpoint holds independent deep copies, so restoring it reinstates
+    the last successful stage and its data. After ``unmasked`` the latest
+    checkpoint is the unmasked result itself, so a late rollback never
+    rewrites or erases the released vector.
+    """
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "received"
-    ctx["round"] = None
-    ctx["masked"] = None
-    ctx["corrected"] = None
-    ctx["unmasked"] = None
+    checkpoint = ctx.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        ctx["stage"] = checkpoint.get("stage", "received")
+        ctx["round"] = copy.deepcopy(checkpoint.get("round"))
+        ctx["masked"] = copy.deepcopy(checkpoint.get("masked"))
+        ctx["corrected"] = copy.deepcopy(checkpoint.get("corrected"))
+        ctx["unmasked"] = copy.deepcopy(checkpoint.get("unmasked"))
     ctx["audit"].append("rollback:" + str(reason))
     return ctx
 
 
 def _fingerprint(record, vector):
+    """Canonical fingerprint of a round and its unmasked vector.
+
+    Only the contract fields participate; the client content is ordered by
+    client name and the dropout list is sorted, so submission order does
+    not affect the digest.
+    """
+    clients = record.get("clients") or []
     payload = {
         "version": record.get("version"),
         "round": record.get("round"),
         "modulus": record.get("modulus"),
         "threshold": record.get("threshold"),
         "clients": [
-            {"client": c["client"], "samples": c["samples"], "vector": list(c["vector"])}
-            for c in record.get("clients") or []
+            {
+                "client": client["client"],
+                "samples": client["samples"],
+                "vector": list(client["vector"]),
+            }
+            for client in sorted(clients, key=lambda item: item["client"])
         ],
         "dropouts": sorted(record.get("dropouts") or []),
         "vector": list(vector or []),
@@ -300,7 +455,7 @@ def _fingerprint(record, vector):
 
 
 def run_round(raw, policy=None):
-    """Drive one round: parse, mask, correct, unmask."""
+    """Drive one round through parse, mask, correct and unmask stages."""
     ctx = new_context()
 
     def result(allowed, reason, fingerprint=None):
@@ -318,24 +473,30 @@ def run_round(raw, policy=None):
     record = parse_round(raw)
     if record is None:
         ctx["audit"].append("parse-failed")
-        return result(False, "invalid-round")
+        return result(False, REASON_INVALID_ROUND)
+
     advance(ctx, "parsed", record)
+
     decision = evaluate_round(record, policy)
     if not decision["allowed"]:
         return result(False, decision["reason"], _fingerprint(record, None))
+
     gone = set(record["dropouts"])
     active = [client for client in record["clients"] if client["client"] not in gone]
-    peers = [client["client"] for client in record["clients"]]
+    all_names = [client["client"] for client in record["clients"]]
+
     masked_sum = [0] * record["dims"]
     for client in active:
-        others = [name for name in peers if name != client["client"]]
+        others = [name for name in all_names if name != client["client"]]
         masked = mask_update(client, others, record["round"], record["modulus"])
         if masked is None:
             ctx["audit"].append("mask-failed")
             return result(False, "invalid-update", _fingerprint(record, None))
         for index, value in enumerate(masked["masked"]):
             masked_sum[index] = (masked_sum[index] + value) % record["modulus"]
+
     advance(ctx, "masked", {"vector": masked_sum})
+
     correction = dropout_correction(
         record["dropouts"],
         [client["client"] for client in active],
@@ -346,10 +507,13 @@ def run_round(raw, policy=None):
     if correction is None:
         ctx["audit"].append("correction-failed")
         return result(False, "invalid-correction", _fingerprint(record, masked_sum))
+
     advance(ctx, "corrected", {"vector": correction})
+
     total = [
         (masked_sum[index] + correction[index]) % record["modulus"]
         for index in range(record["dims"])
     ]
     advance(ctx, "unmasked", {"vector": total})
-    return result(True, "ok", _fingerprint(record, total))
+
+    return result(True, REASON_OK, _fingerprint(record, total))
